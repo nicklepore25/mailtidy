@@ -307,7 +307,7 @@ def test_declining_changes_nothing(env, monkeypatch):
     fake, msgs, claude, _ = env
     before = json.dumps({u: sorted(m["labels"]) + [m["trash"]] for u, m in msgs.items()})
     monkeypatch.setattr(mt, "claude_client", lambda: object())
-    answers = iter(["mom@gmail.com", "", "", "", "y", "", "n"])   # address, 3 sections, promo, storage, "Go ahead?" no
+    answers = iter(["mom@gmail.com", "y", "", "", "", "y", "", "n"])   # address, folders?, 3 sections, promo, storage, "Go ahead?" no
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
     monkeypatch.setattr(mt, "read_line", lambda p: "")
@@ -440,3 +440,20 @@ def test_owner_note_reaches_claude_and_extra_paste_is_dropped(env, monkeypatch):
     assert not (mt.HOME / "about-me.txt").exists()
     mt.OWNER_NOTE = ""
     assert "<owner_note>" not in mt.system_prompt()
+
+
+def test_cleanup_only_makes_no_folders(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    g = mt.Gmail("mom@gmail.com", "x" * 16)
+    scanned, people = mt.scan(g, 60000)
+    senders = mt.summarize_senders(scanned, people, g.address)
+    plan, folders, cost, reviewed = mt.plan_with_claude(object(), senders, use_folders=False)
+    assert folders == [] and not any("folders" in p and "Propose" in p for p in claude.prompts)
+    assert all(p["action"] != "file" for p in plan)                  # bank's "file" became keep
+    it = iter(["put deals in a coupons folder", "", ""])             # trash: ask for a folder anyway
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: next(it))
+    out = []
+    monkeypatch.setattr(mt, "say", lambda *a: out.append(" ".join(map(str, a))))
+    trash, files, unsub, promo = mt.review(plan, scanned, [], senders, reviewed, object(), folders, use_folders=False)
+    assert files == [] and fake.created == []
+    assert not any("File into folders" in line for line in out)

@@ -630,24 +630,28 @@ def sender_line(i, s):
     }, ensure_ascii=False)
 
 
-def plan_with_claude(client, senders):
+def plan_with_claude(client, senders, use_folders=True):
     cands = [s for s in senders if not s["person"] and s["count"] >= 2][:MAX_SENDERS]
     if not cands:
         return [], [], 0.0, set()
     ins = outs = 0
     say(bold("\nAsking Claude to review your %d biggest senders") % len(cands) +
         dim(" (sender names and subject lines only)"))
-    data, i_, o_ = claude_json(client, FOLDER_PROMPT.format(
-        lines="\n".join(sender_line(i, s) for i, s in enumerate(cands[:150]))), FOLDER_SCHEMA, 4000)
-    ins += i_; outs += o_
-    folders = [clean_folder(f) for f in data["folders"] if clean_folder(f)][:9]
-    say("  Suggested folders: " + ", ".join(blue(f) for f in folders))
+    folders = []
+    if use_folders:
+        data, i_, o_ = claude_json(client, FOLDER_PROMPT.format(
+            lines="\n".join(sender_line(i, s) for i, s in enumerate(cands[:150]))), FOLDER_SCHEMA, 4000)
+        ins += i_; outs += o_
+        folders = [clean_folder(f) for f in data["folders"] if clean_folder(f)][:9]
+        say("  Suggested folders: " + ", ".join(blue(f) for f in folders))
 
     decisions = {}
     batches = list(chunks(list(enumerate(cands)), SENDERS_PER_CALL))
     for n, batch in enumerate(batches, 1):
         progress("classifying senders", n - 1, len(batches))
-        prompt = CLASSIFY_PROMPT.format(folders=json.dumps(folders),
+        prompt = CLASSIFY_PROMPT.format(folders=json.dumps(folders) if use_folders else
+                                        "none: the owner wants a cleanup only, so never choose \"file\"; "
+                                        "use \"keep\" for anything worth keeping",
                                         lines="\n".join(sender_line(i, s) for i, s in batch))
         data, i_, o_ = claude_json(client, prompt, DECISION_SCHEMA)
         ins += i_; outs += o_
@@ -786,7 +790,7 @@ def edit_with_claude(client, request, section, shown, rows, folders):
     return data
 
 
-def review(plan, msgs, promo_uids, senders=(), reviewed=(), client=None, folders=()):
+def review(plan, msgs, promo_uids, senders=(), reviewed=(), client=None, folders=(), use_folders=True):
     """Walk through the plan section by section. At each one the owner can press Enter, type numbers to
     skip, type 'none', or just say what they want ("delete these instead", "be stricter with shopping")."""
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
@@ -844,7 +848,7 @@ def review(plan, msgs, promo_uids, senders=(), reviewed=(), client=None, folders
 
     verbs = {"trash": "trash", "file": "file", "unsub": "unsubscribe from"}
     done = []
-    for kind in ("trash", "file", "unsub"):
+    for kind in (("trash", "file", "unsub") if use_folders else ("trash", "unsub")):
         while True:
             cur = shown(kind)
             display(kind, cur)
@@ -882,7 +886,9 @@ def review(plan, msgs, promo_uids, senders=(), reviewed=(), client=None, folders
                 p = rows[ch["id"]]
                 before = kinds(p)
                 p["action"] = ch["action"]
-                if ch["action"] == "file":
+                if ch["action"] == "file" and not use_folders:
+                    p["action"] = "keep"
+                elif ch["action"] == "file":
                     f = clean_folder(ch["folder"])
                     if not f:
                         p["action"] = "keep"
@@ -1164,6 +1170,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="mailtidy", description="Careful, Claude-assisted Gmail cleanup.")
     ap.add_argument("command", nargs="?", default="clean", choices=["clean", "storage", "undo", "forget"])
     ap.add_argument("--dry-run", action="store_true", help="scan and show the plan; change nothing")
+    ap.add_argument("--no-folders", action="store_true", help="cleanup and space only: don't make folders")
     ap.add_argument("--limit", type=int, default=60000, help="look at the newest N messages (default 60000)")
     args = ap.parse_args(argv)
 
@@ -1192,7 +1199,9 @@ def main(argv=None):
         if args.command == "clean":
             ask_owner_note()
             client = claude_client()
-            plan, folders, cost, reviewed = plan_with_claude(client, senders)
+            use_folders = not args.no_folders and yes(
+                "\nAlso organize important mail into folders? (No = just clean up and free space)", True)
+            plan, folders, cost, reviewed = plan_with_claude(client, senders, use_folders)
             say(dim("  Claude cost for this review: about $%.2f" % cost))
             cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
             promo = [m["uid"] for m in msgs.values()
@@ -1203,7 +1212,7 @@ def main(argv=None):
             say(yellow("\nDry run: here's the plan. Nothing will change."))
         trash, files, unsub = [], [], []
         if args.command == "clean":
-            trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed, client, folders)
+            trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed, client, folders, use_folders)
         already = {m["uid"] for p in trash for m in p["targets"]} | set(promo)
         promo = list(set(promo) | set(review_storage(msgs, people, already, number=5 if args.command == "clean" else 1)))
         trash_uids = {m["uid"] for p in trash for m in p["targets"]} | set(promo)

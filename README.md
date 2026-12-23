@@ -58,6 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/nicklepore25/mailtidy/main/install.
 ~/.mailtidy/bin/mailtidy              clean up (asks before every change)
 ~/.mailtidy/bin/mailtidy storage      free up space: biggest senders and emails (no Claude)
 ~/.mailtidy/bin/mailtidy --dry-run    show the plan, change nothing
+~/.mailtidy/bin/mailtidy --no-folders cleanup and free space only (it also asks at the start)
 ~/.mailtidy/bin/mailtidy undo         reverse the last run
 ~/.mailtidy/bin/mailtidy forget       remove saved passwords from Keychain
 ```
