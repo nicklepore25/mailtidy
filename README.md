@@ -20,6 +20,10 @@ It walks you through everything, step by step:
    - **Unsubscribe in bulk** from stores and mailing lists, biggest Primary-inbox offenders first
    - **Sweep** old promotions
    - **Storage:** your Google storage, the senders taking the most space, and the biggest single emails
+
+   At every step you can press Enter to accept, type numbers to skip, type `none`, or **just say what you
+   want**, like *"delete these instead of filing them"*, *"be stricter with the shopping emails"* or
+   *"keep anything from Target"*. Claude updates the plan, shows it again, and waits for you.
 5. **Free the space now (optional):** Trash still counts against storage for 30 days. At the end it offers to
    permanently delete *only what this run trashed*. You have to type `DELETE`; otherwise it stays in Trash.
 6. **Undo** anytime: `~/.mailtidy/bin/mailtidy undo` (for anything not permanently deleted)

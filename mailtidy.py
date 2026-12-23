@@ -570,7 +570,7 @@ def plan_with_claude(client, senders):
     plan = []
     for i, s in enumerate(cands):
         d = decisions.get(i)
-        if not d or d["action"] == "keep" and not d["unsubscribe"]:
+        if not d:
             continue
         d["folder"] = clean_folder(d["folder"])
         if d["action"] == "file" and d["folder"] not in folders:
@@ -634,11 +634,76 @@ def who(s):
     return (s["name"] or s["addr"])[:38]
 
 
-def review(plan, msgs, promo_uids, senders=(), reviewed=()):
+EDIT_PROMPT = """The owner is reviewing the cleanup plan and typed this request:
+
+  "{request}"
+
+They were looking at this section: {section}. Its numbered list, as they saw it:
+{shown}
+
+Every sender in the plan (id, sender, emails, current action, folder, unsubscribe):
+{rows}
+
+Folders so far: {folders}
+
+Change the plan to do what they asked, and nothing else. Numbers they mention refer to the numbered list
+above (use the matching id). "Delete" means trash. If they ask to delete or unsubscribe from "more" or to
+be stricter, pick additional senders that fit what they described, still never bills, banks, accounts,
+health, government, travel bookings or real people unless they name that sender explicitly. You may use
+a new short folder name if they ask for one. Return only the senders whose plan changes, and a one or two
+sentence reply in plain English saying what you changed."""
+
+EDIT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reply": {"type": "string"},
+        "changes": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "action": {"type": "string", "enum": ["keep", "file", "trash_old", "trash_all"]},
+                "folder": {"type": "string"},
+                "unsubscribe": {"type": "boolean"},
+            },
+            "required": ["id", "action", "folder", "unsubscribe"],
+            "additionalProperties": False,
+        }},
+    },
+    "required": ["reply", "changes"], "additionalProperties": False,
+}
+
+KIND_OF = {"trash_old": "trash", "trash_all": "trash", "file": "file"}
+SECTION_TITLES = {"trash": "Trash", "file": "Folders", "unsub": "Unsubscribe"}
+
+
+def kinds(p):
+    out = set()
+    if p["action"] in KIND_OF:
+        out.add(KIND_OF[p["action"]])
+    if p["unsubscribe"]:
+        out.add("unsub")
+    return out
+
+
+def edit_with_claude(client, request, section, shown, rows, folders):
+    lines = "\n".join(json.dumps({"id": i, "from": who(p["sender"]), "emails": p["sender"]["count"],
+                                  "action": p["action"], "folder": p["folder"], "unsubscribe": p["unsubscribe"],
+                                  "can_unsubscribe": p["sender"]["can_unsubscribe"]}, ensure_ascii=False)
+                      for i, p in enumerate(rows))
+    shown_txt = "\n".join("  %d. (id %d) %s" % (n, rows.index(p), who(p["sender"])) for n, p in enumerate(shown, 1))
+    data, _, _ = claude_json(client, EDIT_PROMPT.format(request=request, section=section, shown=shown_txt or "  (empty)",
+                                                       rows=lines, folders=json.dumps(sorted(folders))), EDIT_SCHEMA)
+    return data
+
+
+def review(plan, msgs, promo_uids, senders=(), reviewed=(), client=None, folders=()):
+    """Walk through the plan section by section. At each one the owner can press Enter, type numbers to
+    skip, type 'none', or just say what they want ("delete these instead", "be stricter with shopping")."""
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
     by_addr = defaultdict(list)
     for m in msgs.values():
         by_addr[m["addr"]].append(m)
+    folders = set(folders)
 
     def targets(p):
         ms = [m for m in by_addr[p["sender"]["addr"]] if not m["starred"]]
@@ -650,41 +715,115 @@ def review(plan, msgs, promo_uids, senders=(), reviewed=()):
             ms = [m for m in ms if m["inbox"] or not m["user_labels"]]
         return ms
 
-    trash = [p for p in plan if p["action"] in ("trash_all", "trash_old")]
-    files = [p for p in plan if p["action"] == "file"]
-    unsub = [p for p in plan if p["unsubscribe"]]
-    for p in plan:
+    rows = list(plan)
+    have = {p["sender"]["addr"] for p in rows}
+    rows += [p for p in bulk_unsubscribe_list([], senders, set(reviewed) | have)]
+    for p in rows:
+        p["ok"], p["no"] = set(), set()
+
+    def shown(kind):
+        out = [p for p in rows if kind in kinds(p) and kind not in p["no"]]
+        for p in out:
+            p["targets"] = targets(p)
+        if kind == "unsub":
+            out.sort(key=lambda p: (-p["sender"]["primary_per_month"], -p["sender"]["per_month"]))
+        else:
+            out = [p for p in out if p["targets"]]
+        return out
+
+    def display(kind, cur):
+        if kind == "trash":
+            show_section("1. Move to Trash (recoverable for 30 days)", cur, lambda p: "%-38s %5d emails  %s  %s" % (
+                who(p["sender"]), len(p["targets"]), "all" if p["action"] == "trash_all" else "older than 30 days",
+                dim(p["reason"])))
+        elif kind == "file":
+            show_section("2. File into folders (and out of the inbox)", cur, lambda p: "%-38s %5d emails  -> %s  %s" % (
+                who(p["sender"]), len(p["targets"]), blue(p["folder"]), dim(p["reason"])))
+        else:
+            say("\n" + bold("3. Unsubscribe in bulk: %d stores and mailing lists" % len(cur)) +
+                dim("  (emails a month lately, and how many of those land in Primary)"))
+            for n, p in enumerate(cur, 1):
+                s = p["sender"]
+                say("  %3d. %-38s %5.1f/mo  %s  %s" % (n, who(s), s["per_month"],
+                    (yellow("%4.1f in Primary" % s["primary_per_month"]) if s["primary_per_month"] else dim("  0 in Primary")),
+                    dim(p["reason"])))
+            if cur:
+                total = sum(p["sender"]["per_month"] for p in cur)
+                prim = sum(p["sender"]["primary_per_month"] for p in cur)
+                say(bold("       Together: about %d emails a month, %d of them in Primary." % (round(total), round(prim))))
+
+    verbs = {"trash": "trash", "file": "file", "unsub": "unsubscribe from"}
+    done = []
+    for kind in ("trash", "file", "unsub"):
+        while True:
+            cur = shown(kind)
+            display(kind, cur)
+            if not cur:
+                say(dim("  (nothing here)"))
+            hint = "  Enter = %s all%s, 'none', or tell me what to change" % (
+                verbs[kind], ", numbers = skip those (e.g. 3 7)" if cur else "")
+            ans = ask(hint).strip()
+            if not ans:
+                for p in cur:
+                    p["ok"].add(kind)
+                break
+            if ans.lower() in ("none", "n", "no", "skip"):
+                for p in cur:
+                    p["no"].add(kind)
+                break
+            if re.fullmatch(r"[\d\s,]+", ans):
+                skip = {int(x) for x in re.findall(r"\d+", ans)}
+                for n, p in enumerate(cur, 1):
+                    (p["no"] if n in skip else p["ok"]).add(kind)
+                break
+            if client is None:
+                say(yellow("  Type numbers, 'none', or press Enter."))
+                continue
+            say(dim("  Asking Claude..."))
+            try:
+                data = edit_with_claude(client, ans, SECTION_TITLES[kind], cur, rows, folders)
+            except RuntimeError as e:
+                say(red("  %s" % e))
+                continue
+            say("  " + blue(data["reply"]))
+            for ch in data["changes"]:
+                if not 0 <= ch["id"] < len(rows):
+                    continue
+                p = rows[ch["id"]]
+                before = kinds(p)
+                p["action"] = ch["action"]
+                if ch["action"] == "file":
+                    f = clean_folder(ch["folder"])
+                    if not f:
+                        p["action"] = "keep"
+                    else:
+                        p["folder"] = f
+                        folders.add(f)
+                p["unsubscribe"] = ch["unsubscribe"] and p["sender"]["can_unsubscribe"]
+                p["reason"] = "you asked"
+                for k in kinds(p) - before:
+                    p["no"].discard(k)
+                    if k in done:              # a section already passed: their request is the approval
+                        p["ok"].add(k)
+                        say(green("  Added to %s: %s" % (SECTION_TITLES[k], who(p["sender"]))))
+                for k in before - kinds(p):
+                    p["ok"].discard(k)
+        done.append(kind)
+
+    trash = [p for p in rows if "trash" in kinds(p) and "trash" in p["ok"]]
+    files = [p for p in rows if "file" in kinds(p) and "file" in p["ok"]]
+    unsub = [p for p in rows if "unsub" in kinds(p) and "unsub" in p["ok"]]
+    for p in trash + files:
         p["targets"] = targets(p)
     trash = [p for p in trash if p["targets"]]
     files = [p for p in files if p["targets"]]
-
-    show_section("1. Move to Trash (recoverable for 30 days)", trash, lambda p: "%-38s %5d emails  %s  %s" % (
-        who(p["sender"]), len(p["targets"]), "all" if p["action"] == "trash_all" else "older than 30 days",
-        dim(p["reason"])))
-    trash = pick(trash, "trash")
-
-    show_section("2. File into folders (and out of the inbox)", files, lambda p: "%-38s %5d emails  -> %s  %s" % (
-        who(p["sender"]), len(p["targets"]), blue(p["folder"]), dim(p["reason"])))
-    files = pick(files, "file")
-
-    unsub = bulk_unsubscribe_list(unsub, senders, reviewed)
-    say("\n" + bold("3. Unsubscribe in bulk: %d stores and mailing lists" % len(unsub)) +
-        dim("  (emails a month lately, and how many of those land in Primary)"))
-    for n, p in enumerate(unsub, 1):
-        s = p["sender"]
-        say("  %3d. %-38s %5.1f/mo  %s  %s" % (n, who(s), s["per_month"],
-            (yellow("%4.1f in Primary" % s["primary_per_month"]) if s["primary_per_month"] else dim("  0 in Primary")),
-            dim(p["reason"])))
-    if unsub:
-        total = sum(p["sender"]["per_month"] for p in unsub)
-        prim = sum(p["sender"]["primary_per_month"] for p in unsub)
-        say(bold("       Together: about %d emails a month, %d of them in Primary." % (round(total), round(prim))))
-    unsub = pick(unsub, "unsubscribe from")
     if unsub:
         save_unsub_list(unsub)
 
     promo = []
     if promo_uids:
+        keep = {p["sender"]["addr"] for p in rows if p["action"] == "keep"}
+        promo_uids = [u for u in promo_uids if msgs[u]["addr"] not in keep]
         say("\n" + bold("4. Old promotions") + ": %s more emails in the Promotions tab older than 30 days." % f"{len(promo_uids):,}")
         if yes("  Move them to Trash too?", True):
             promo = promo_uids
@@ -972,7 +1111,7 @@ def main(argv=None):
             say(yellow("\nDry run: here's the plan. Nothing will change."))
         trash, files, unsub = [], [], []
         if args.command == "clean":
-            trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed)
+            trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed, client, folders)
         already = {m["uid"] for p in trash for m in p["targets"]} | set(promo)
         promo = list(set(promo) | set(review_storage(msgs, people, already, number=5 if args.command == "clean" else 1)))
         trash_uids = {m["uid"] for p in trash for m in p["targets"]} | set(promo)

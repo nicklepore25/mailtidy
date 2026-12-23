@@ -190,6 +190,8 @@ class FakeClaude:
 
     def __call__(self, client, prompt, schema, max_tokens=16000):
         self.prompts.append(prompt)
+        if "reply" in schema["properties"]:
+            return self.edit(prompt), 0, 0
         if "folders" in schema["properties"]:
             return {"folders": ["Bills & Banking", "Shopping/Orders", "Newsletters"]}, 1000, 100
         ids = {json.loads(l)["from"]: json.loads(l)["id"] for l in prompt.splitlines() if l.startswith("{")}
@@ -202,6 +204,18 @@ class FakeClaude:
             elif "bakery" in frm:
                 out.append(dict(id=i, action="keep", folder="", unsubscribe=False, reason="she likes it"))
         return {"decisions": out}, 2000, 300
+
+    def edit(self, prompt):
+        request = re.search(r'typed this request:\s+"(.*)"', prompt).group(1)
+        rows = [json.loads(l) for l in prompt.splitlines() if l.startswith('{"id"')]
+        find = lambda word: next(r["id"] for r in rows if word in r["from"].lower())
+        if "bakery" in request:
+            return {"reply": "Done, the bakery goes to Trash.",
+                    "changes": [dict(id=find("bakery"), action="trash_all", folder="", unsubscribe=False)]}
+        if "coupons" in request:
+            return {"reply": "Moved Deals Daily into Coupons and kept the unsubscribe.",
+                    "changes": [dict(id=find("deals"), action="file", folder="Coupons & Codes", unsubscribe=True)]}
+        return {"reply": "No changes.", "changes": []}
 
 
 @pytest.fixture
@@ -365,3 +379,40 @@ def test_purge_skipped_unless_DELETE_typed(env, monkeypatch):
     mt.main(["storage"])
     assert not getattr(fake, "expunged", [])
     assert sum(m["trash"] for m in msgs.values()) == 3              # still recoverable in Trash
+
+
+def plan_and_review(env, monkeypatch, answers):
+    fake, msgs, claude, posted = env
+    g, scanned, people, plan, folders, reviewed = run_plan(fake)
+    senders = mt.summarize_senders(scanned, people, g.address)
+    it = iter(answers)
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: next(it))
+    out = []
+    monkeypatch.setattr(mt, "say", lambda *a: out.append(" ".join(map(str, a))))
+    res = mt.review(plan, scanned, [], senders, reviewed, client=object(), folders=folders)
+    return res, "\n".join(out)
+
+
+def test_plain_english_request_reshows_section_with_change(env, monkeypatch):
+    # trash section: ask for the bakery too, then Enter; file: Enter; unsub: Enter
+    (trash, files, unsub, promo), text = plan_and_review(env, monkeypatch,
+                                                         ["please also delete the bakery stuff", "", "", ""])
+    assert "Done, the bakery goes to Trash." in text
+    assert {p["sender"]["addr"] for p in trash} == {"deals@shop.example", "hi@bakery.example"}
+    assert text.count("1. Move to Trash") == 2                      # shown again after the edit
+
+
+def test_request_in_later_section_counts_as_approval(env, monkeypatch):
+    # trash: Enter; file: Enter; unsub: move Deals to a folder instead, then Enter
+    (trash, files, unsub, promo), text = plan_and_review(env, monkeypatch,
+                                                         ["", "", "put deals in a coupons folder", ""])
+    assert "Added to Folders: Deals Daily" in text
+    assert "deals@shop.example" not in {p["sender"]["addr"] for p in trash}
+    deals = next(p for p in files if p["sender"]["addr"] == "deals@shop.example")
+    assert deals["folder"] == "Coupons and Codes"
+    assert "deals@shop.example" in {p["sender"]["addr"] for p in unsub}
+
+
+def test_numbers_still_skip(env, monkeypatch):
+    (trash, files, unsub, promo), text = plan_and_review(env, monkeypatch, ["1", "", ""])
+    assert trash == []
