@@ -46,8 +46,15 @@ class FakeIMAP:
                       b'(\\Sent \\HasNoChildren) "/" "[Gmail]/Sent Mail"',
                       b'(\\HasNoChildren) "/" "Family"']
 
-    def examine(self, f): self.folder = f.strip('"'); return "OK", [b"1"]
-    def select(self, f): self.folder = f.strip('"'); return "OK", [b"1"]
+    def select(self, mailbox="INBOX", readonly=False):
+        self.folder, self.readonly = mailbox.strip('"'), readonly
+        return "OK", [b"1"]
+
+    def __getattr__(self, name):
+        # Anything mailtidy calls must exist on the real imaplib class too.
+        if not hasattr(mt.imaplib.IMAP4, name):
+            raise AttributeError("real imaplib has no %r" % name)
+        raise AttributeError("fake IMAP doesn't implement %r" % name)
     def create(self, f): self.created.append(f.strip('"')); return "OK", [b""]
 
     def _in_folder(self):
@@ -60,6 +67,9 @@ class FakeIMAP:
     def uid(self, cmd, *args):
         self.calls.append((cmd,) + args)
         cmd = cmd.upper()
+        assert cmd in mt.imaplib.Commands, "real imaplib rejects UID %s" % cmd
+        if cmd in ("COPY", "MOVE", "STORE"):
+            assert not getattr(self, "readonly", False), "%s while the folder is open read-only" % cmd
         if cmd == "SEARCH":
             if args[0] == "ALL":
                 return "OK", [" ".join(map(str, self._in_folder())).encode()]
@@ -292,3 +302,13 @@ def test_mailto_unsubscribe_path(env, monkeypatch):
     senders = {s["addr"]: s for s in mt.summarize_senders(scanned, people, g.address)}
     ok, manual = mt.unsubscribe(g, [{"sender": senders["news@shoes.example"]}], scanned)
     assert ok == ["Shoe Store"] and posted == ["mailto:leave@shoes.example?subject=unsubscribe"]
+
+
+def test_every_imap_method_used_exists_in_real_imaplib():
+    import ast
+    tree = ast.parse((ROOT / "mailtidy.py").read_text())
+    used = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Attribute)
+            and n.func.value.attr == "m"}
+    missing = [u for u in used if not hasattr(mt.imaplib.IMAP4, u)]
+    assert used and not missing, missing

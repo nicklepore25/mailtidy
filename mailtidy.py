@@ -183,7 +183,7 @@ class Gmail:
         key = (folder, readonly)
         if self.selected == key:
             return
-        typ, data = (self.m.examine if readonly else self.m.select)(imap_quote(folder))
+        typ, data = self.m.select(imap_quote(folder), readonly=readonly)
         if typ != "OK":
             raise RuntimeError("Couldn't open %s: %s" % (folder, data))
         self.selected = key
