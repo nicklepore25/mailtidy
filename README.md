@@ -11,10 +11,12 @@ curl -fsSL https://raw.githubusercontent.com/nicklepore25/mailtidy/main/install.
 It walks you through everything, step by step:
 
 1. **Sign in** with a Gmail *app password* (a 16-letter code made just for this; it opens the page for you).
-2. **Scan** (read-only). It finds your biggest senders, what's in Promotions, and the people you write to.
-3. **Claude reviews your biggest senders** and suggests a plan. Claude sees sender names, counts and
+2. **Tell Claude about yourself (optional).** A few sentences about your work, projects and people, so it
+   knows what matters. It's used for this run only unless you choose to save it on your computer.
+3. **Scan** (read-only). It finds your biggest senders, what's in Promotions, and the people you write to.
+4. **Claude reviews your biggest senders** and suggests a plan. Claude sees sender names, counts and
    subject lines only, never the body of an email.
-4. **You approve each part:**
+5. **You approve each part:**
    - **Trash** marketing and noise (it goes to Trash, recoverable for 30 days)
    - **File** important mail (bills, banks, travel, health...) into a few plain folders, out of the inbox
    - **Unsubscribe in bulk** from stores and mailing lists, biggest Primary-inbox offenders first
@@ -24,9 +26,9 @@ It walks you through everything, step by step:
    At every step you can press Enter to accept, type numbers to skip, type `none`, or **just say what you
    want**, like *"delete these instead of filing them"*, *"be stricter with the shopping emails"* or
    *"keep anything from Target"*. Claude updates the plan, shows it again, and waits for you.
-5. **Free the space now (optional):** Trash still counts against storage for 30 days. At the end it offers to
+6. **Free the space now (optional):** Trash still counts against storage for 30 days. At the end it offers to
    permanently delete *only what this run trashed*. You have to type `DELETE`; otherwise it stays in Trash.
-6. **Undo** anytime: `~/.mailtidy/bin/mailtidy undo` (for anything not permanently deleted)
+7. **Undo** anytime: `~/.mailtidy/bin/mailtidy undo` (for anything not permanently deleted)
 
 **Short on storage?** Run only the storage part (no Claude, no API key needed):
 
@@ -37,7 +39,8 @@ curl -fsSL https://raw.githubusercontent.com/nicklepore25/mailtidy/main/install.
 ## What it never does
 
 - Permanently delete anything unless you type `DELETE` at the very end. Otherwise trashed mail stays in Gmail's Trash for 30 days.
-- Touch **starred** mail, mail you already put in your own labels, or mail from **anyone you've written to**.
+- Touch **starred** mail, mail you already put in your own labels, or mail from **anyone you've written to**
+  (and everyone at a work domain where you've written to two or more people, like an agency or office).
 - Send your mail anywhere except Anthropic's API, and only sender names, counts and subject lines.
 - Save passwords unless you say yes (then only in this Mac's Keychain). `mailtidy forget` removes them.
 - Read any other file on your computer. Everything it keeps is in `~/.mailtidy`; delete that folder to remove it.

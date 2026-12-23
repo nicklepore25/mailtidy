@@ -310,6 +310,7 @@ def test_declining_changes_nothing(env, monkeypatch):
     answers = iter(["mom@gmail.com", "", "", "", "y", "", "n"])   # address, 3 sections, promo, storage, "Go ahead?" no
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
+    monkeypatch.setattr(mt, "read_line", lambda p: "")
     mt.main([])
     after = json.dumps({u: sorted(m["labels"]) + [m["trash"]] for u, m in msgs.items()})
     assert before == after
@@ -416,3 +417,26 @@ def test_request_in_later_section_counts_as_approval(env, monkeypatch):
 def test_numbers_still_skip(env, monkeypatch):
     (trash, files, unsub, promo), text = plan_and_review(env, monkeypatch, ["1", "", ""])
     assert trash == []
+
+
+def test_work_domains_are_protected_but_webmail_is_not():
+    p = mt.Protected(["agent@talent.example", "assistant@talent.example", "pal@gmail.com", "x@gmail.com",
+                      "one@solo.example"])
+    assert "newperson@talent.example" in p            # two people there -> whole domain
+    assert "stranger@gmail.com" not in p               # webmail never protects a whole domain
+    assert "other@solo.example" not in p               # only one person there
+    assert "one@solo.example" in p and "PAL@gmail.com" in p
+
+
+def test_owner_note_reaches_claude_and_extra_paste_is_dropped(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    lines = iter(["I'm an actor and filmmaker.", "Never delete anything about auditions.", ""])
+    monkeypatch.setattr(mt, "read_line", lambda p: next(lines))
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: "n")      # don't save
+    mt.ask_owner_note()
+    assert mt.OWNER_NOTE == "I'm an actor and filmmaker. Never delete anything about auditions."
+    sp = mt.system_prompt()
+    assert "<owner_note>" in sp and "auditions" in sp
+    assert not (mt.HOME / "about-me.txt").exists()
+    mt.OWNER_NOTE = ""
+    assert "<owner_note>" not in mt.system_prompt()
