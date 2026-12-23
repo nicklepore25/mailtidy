@@ -20,7 +20,8 @@ It walks you through everything, step by step:
    - **Trash** marketing and noise (it goes to Trash, recoverable for 30 days)
    - **File** important mail (bills, banks, travel, health...) into a few plain folders, out of the inbox
    - **Unsubscribe in bulk** from stores and mailing lists, biggest Primary-inbox offenders first
-   - **Sweep** old promotions
+   - **Clear whole Gmail tabs:** Promotions, Social and Updates, each one: all, older than 30 days, or skip.
+     Primary is never touched, and senders Claude marked as worth keeping are left out unless you say so
    - **Storage:** your Google storage, the senders taking the most space, and the biggest single emails
 
    At every step you can press Enter to accept, type numbers to skip, type `none`, or **just say what you

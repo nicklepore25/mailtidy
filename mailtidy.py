@@ -352,6 +352,32 @@ def parse_headers(raw):
     }
 
 
+def fetch_meta(g, uids, label):
+    """Headers, flags, size and labels for these UIDs (All Mail must be selected)."""
+    msgs, done = {}, 0
+    items = "(UID FLAGS RFC822.SIZE X-GM-MSGID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)])"
+    cat_of, inbox = getattr(g, "cat_of", {}), getattr(g, "inbox_uids", set())
+    for uid, meta, lit in g.fetch(uids, items):
+        if uid is None:
+            done = min(done + BATCH, len(uids))
+            progress(label, done, len(uids))
+            continue
+        h = parse_headers(lit)
+        flags = (META_FLAGS.search(meta).group(1).decode() if META_FLAGS.search(meta) else "")
+        labels = parse_labels(meta)
+        msgs[uid] = {
+            "uid": uid, "addr": h["addr"], "name": h["name"], "subject": h["subject"], "date": h["date"],
+            "unsub": h["unsub"], "unsub_post": h["unsub_post"],
+            "seen": "\\Seen" in flags, "starred": "\\Flagged" in flags,
+            "size": int(META_SIZE.search(meta).group(1)) if META_SIZE.search(meta) else 0,
+            "msgid": int(META_MSGID.search(meta).group(1)) if META_MSGID.search(meta) else None,
+            "user_labels": [l for l in labels if not l.startswith("\\")],
+            "inbox": uid in inbox, "category": cat_of.get(uid),
+        }
+
+    return msgs
+
+
 def scan(g, limit):
     say(bold("\nScanning your mailbox") + dim(" (read-only: nothing changes yet)"))
     g.all_mail(readonly=True)
@@ -370,29 +396,11 @@ def scan(g, limit):
         for u in g.search("category:%s" % cat):
             cat_of[u] = cat
     inbox = set(g.search("in:inbox"))
+    g.cat_of, g.inbox_uids = cat_of, inbox     # kept for clearing whole tabs later
+    msgs = fetch_meta(g, uids, "reading headers")
 
-    msgs = {}
-    items = "(UID FLAGS RFC822.SIZE X-GM-MSGID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)])"
-    done = 0
-    for uid, meta, lit in g.fetch(uids, items):
-        if uid is None:
-            done = min(done + BATCH, len(uids))
-            progress("reading headers", done, len(uids))
-            continue
-        h = parse_headers(lit)
-        flags = (META_FLAGS.search(meta).group(1).decode() if META_FLAGS.search(meta) else "")
-        labels = parse_labels(meta)
-        msgs[uid] = {
-            "uid": uid, "addr": h["addr"], "name": h["name"], "subject": h["subject"], "date": h["date"],
-            "unsub": h["unsub"], "unsub_post": h["unsub_post"],
-            "seen": "\\Seen" in flags, "starred": "\\Flagged" in flags,
-            "size": int(META_SIZE.search(meta).group(1)) if META_SIZE.search(meta) else 0,
-            "msgid": int(META_MSGID.search(meta).group(1)) if META_MSGID.search(meta) else None,
-            "user_labels": [l for l in labels if not l.startswith("\\")],
-            "inbox": uid in inbox, "category": cat_of.get(uid),
-        }
 
-    # People she writes to are protected.
+    # People they write to are protected.
     people = set()
     sent = g.folders.get("\\Sent")
     if sent:
@@ -939,14 +947,7 @@ def review(plan, msgs, promo_uids, senders=(), reviewed=(), client=None, folders
     if unsub:
         save_unsub_list(unsub)
 
-    promo = []
-    if promo_uids:
-        keep = {p["sender"]["addr"] for p in rows if p["action"] == "keep"}
-        promo_uids = [u for u in promo_uids if msgs[u]["addr"] not in keep]
-        say("\n" + bold("4. Old promotions") + ": %s more emails in the Promotions tab older than 30 days." % f"{len(promo_uids):,}")
-        if yes("  Move them to Trash too?", True):
-            promo = promo_uids
-    return trash, files, unsub, promo
+    return trash, files, unsub, []
 
 
 # ---------------------------------------------------------------- doing it
@@ -1127,6 +1128,55 @@ def sign_in():
     return g
 
 
+# ---------------------------------------------------------------- whole Gmail tabs
+TAB_NAMES = {"promotions": "Promotions", "social": "Social", "updates": "Updates", "forums": "Forums"}
+
+
+def review_tabs(g, msgs, people, important, already, number=4):
+    """Offer to clear Gmail's Promotions, Social, Updates and Forums tabs in bulk (never Primary).
+    Same protections as everything else, plus senders Claude marked important unless the owner opts in."""
+    cat_of = getattr(g, "cat_of", {})
+    counts = Counter(cat_of.values())
+    if not any(counts.get(t) for t in TAB_NAMES):
+        return []
+    say("\n" + bold("%d. Clear whole Gmail tabs" % number) + dim("  (Primary is never touched)"))
+    for t in TAB_NAMES:
+        if counts.get(t):
+            say("       %-11s %s emails" % (TAB_NAMES[t], f"{counts[t]:,}"))
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
+    chosen = []
+    for t, name in TAB_NAMES.items():
+        if not counts.get(t):
+            continue
+        warn = "  Updates often holds bills, receipts and bank alerts." if t == "updates" else ""
+        ans = ask("  %s: type 'all' to trash all of it, 'old' for older than 30 days, or Enter to skip%s" % (
+            bold(name), dim(warn))).lower()
+        if ans not in ("all", "a", "old", "o"):
+            continue
+        uids = [u for u, c in cat_of.items() if c == t]
+        missing = [u for u in uids if u not in msgs]
+        if missing:
+            g.all_mail(readonly=True)
+            msgs.update(fetch_meta(g, missing, "reading older %s" % name))
+        pool = [msgs[u] for u in uids if u in msgs and u not in already and u not in chosen]
+        if ans.startswith("o"):
+            pool = [m for m in pool if m["date"] and m["date"] < cutoff]
+        safe = [m for m in pool if not m["starred"] and not m["user_labels"] and m["addr"] not in people]
+        prot = len(pool) - len(safe)
+        flagged = [m for m in safe if m["addr"] in important]
+        take = [m for m in safe if m["addr"] not in important]
+        if flagged:
+            n_send = len({m["addr"] for m in flagged})
+            if yes("    Also include %s emails from %d senders Claude marked as worth keeping?" % (
+                    f"{len(flagged):,}", n_send), False):
+                take += flagged
+        mb = sum(m["size"] for m in take) / 1e6
+        say(green("    %s: %s emails (%s) will go to Trash." % (name, f"{len(take):,}", human_mb(mb))) +
+            (dim("  %s protected (starred, your labels, people you write to) stay." % f"{prot:,}") if prot else ""))
+        chosen += [m["uid"] for m in take]
+    return chosen
+
+
 # ---------------------------------------------------------------- storage
 def human_mb(mb):
     return "%.1f GB" % (mb / 1000) if mb >= 1000 else "%d MB" % round(mb)
@@ -1238,18 +1288,17 @@ def main(argv=None):
                 "\nAlso organize important mail into folders? (No = just clean up and free space)", True)
             plan, folders, cost, reviewed = plan_with_claude(client, senders, use_folders)
             say(dim("  Claude cost for this review: about $%.2f" % cost))
-            cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
-            promo = [m["uid"] for m in msgs.values()
-                     if m["category"] == "promotions" and not m["starred"] and not m["user_labels"]
-                     and m["addr"] not in people and m["addr"] not in reviewed and m["date"] and m["date"] < cutoff]
 
         if args.dry_run:
             say(yellow("\nDry run: here's the plan. Nothing will change."))
         trash, files, unsub = [], [], []
         if args.command == "clean":
             trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed, client, folders, use_folders)
-        already = {m["uid"] for p in trash for m in p["targets"]} | set(promo)
-        promo = list(set(promo) | set(review_storage(msgs, people, already, number=5 if args.command == "clean" else 1)))
+        already = {m["uid"] for p in trash for m in p["targets"]}
+        important = {p["sender"]["addr"] for p in plan if p["action"] in ("keep", "file")}
+        tabs = review_tabs(g, msgs, people, important, already, number=4 if args.command == "clean" else 1)
+        already |= set(tabs)
+        promo = list(set(tabs) | set(review_storage(msgs, people, already, number=5 if args.command == "clean" else 2)))
         trash_uids = {m["uid"] for p in trash for m in p["targets"]} | set(promo)
         n_trash = len(trash_uids)
         mb = sum(msgs[u]["size"] for u in trash_uids if u in msgs) / 1e6

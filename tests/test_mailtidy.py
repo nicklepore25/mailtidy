@@ -287,10 +287,13 @@ def test_full_run_then_undo(env, monkeypatch):
     promo = [m["uid"] for m in scanned.values() if m["category"] == "promotions" and not m["starred"]
              and not m["user_labels"] and m["addr"] not in people and m["addr"] not in reviewed
              and m["date"] < cutoff]
-    answers = iter(["", "", "", "y"])                  # accept all sections + promo sweep
+    # accept all 3 sections; tabs: Promotions 'old', don't include Claude-important, skip Updates
+    answers = iter(["", "", "", "old", "n", ""])
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     senders = mt.summarize_senders(scanned, people, g.address)
     trash, files, unsub, promo = mt.review(plan, scanned, promo, senders, reviewed)
+    important = {p["sender"]["addr"] for p in plan if p["action"] in ("keep", "file")}
+    promo = mt.review_tabs(g, scanned, people, important, {m["uid"] for p in trash for m in p["targets"]})
     mt.apply(g, trash, files, unsub, promo, scanned)
 
     by = lambda s: [m for m in msgs.values() if s in m["hdr"].decode()]
@@ -301,8 +304,8 @@ def test_full_run_then_undo(env, monkeypatch):
     bank = by("bank.example")
     assert all("Bills and Banking" in m["labels"] and "\\Inbox" not in m["labels"] and not m["trash"] for m in bank)
     assert not any(m["trash"] for m in by("jo@gmail.com"))         # person untouched
-    assert not any(m["trash"] for m in by("bakery"))               # Claude said keep: sweep skips it
-    assert all(m["trash"] for m in by("rare.example"))             # unreviewed old promos swept
+    assert not any(m["trash"] for m in by("bakery"))               # Claude said keep: tab clear skips it
+    assert all(m["trash"] for m in by("rare.example"))             # old Promotions cleared
     assert posted == ["https://shop.example/u?1"]                  # one-click; shoe store has no promo tag
     assert [p["sender"]["addr"] for p in unsub] == ["deals@shop.example"]
     assert "Bills and Banking" in fake.created
@@ -317,7 +320,8 @@ def test_declining_changes_nothing(env, monkeypatch):
     fake, msgs, claude, _ = env
     before = json.dumps({u: sorted(m["labels"]) + [m["trash"]] for u, m in msgs.items()})
     monkeypatch.setattr(mt, "claude_client", lambda: object())
-    answers = iter(["mom@gmail.com", "y", "", "", "", "y", "", "n"])   # address, folders?, 3 sections, promo, storage, "Go ahead?" no
+    # address, folders?, 3 sections, tabs (Promotions, Updates), storage, "Go ahead?" no
+    answers = iter(["mom@gmail.com", "y", "", "", "", "", "", "", "n"])
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
     monkeypatch.setattr(mt, "read_line", lambda p: "")
@@ -366,8 +370,8 @@ def test_storage_mode_trashes_big_mail_and_purges_only_after_DELETE(env, monkeyp
     fake, msgs, claude, _ = env
     monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
     monkeypatch.setattr(mt, "claude_client", lambda: pytest.fail("storage mode must not call Claude"))
-    # address, heavy senders: Enter (all), Go ahead: y, purge: DELETE
-    answers = iter(["mom@gmail.com", "", "y", "DELETE"])
+    # address, tabs: skip Promotions + Updates, heavy senders: Enter (all), Go ahead: y, purge: DELETE
+    answers = iter(["mom@gmail.com", "", "", "", "y", "DELETE"])
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     out = []
     monkeypatch.setattr(mt, "say", lambda *a: out.append(" ".join(map(str, a))))
@@ -385,7 +389,7 @@ def test_storage_mode_trashes_big_mail_and_purges_only_after_DELETE(env, monkeyp
 def test_purge_skipped_unless_DELETE_typed(env, monkeypatch):
     fake, msgs, claude, _ = env
     monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
-    answers = iter(["mom@gmail.com", "", "y", "delete"])             # lowercase doesn't count
+    answers = iter(["mom@gmail.com", "", "", "", "y", "delete"])     # lowercase doesn't count
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     mt.main(["storage"])
     assert not getattr(fake, "expunged", [])
@@ -495,3 +499,42 @@ def test_existing_label_with_other_case_is_reused_and_hidden_label_is_skipped(en
     assert "Filed 12 emails into 1 folders." in text
     log = json.loads(path.read_text())
     assert list(log["filed"]) == ["bills and banking"]                     # undo uses the real name
+
+
+def test_clear_whole_tabs(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    old = dict(msgs)                                      # very old Social mail gets the lowest UIDs,
+    msgs.clear()                                          # like the oldest mail in a real mailbox
+    for d in range(30):
+        msgs[d + 1] = {"hdr": hdr("Social Site <n@social.example>", "you have a notification", 2000 + d), "category": "social",
+                       "msgid": 7000 + d, "labels": {"\\Inbox"}, "flags": ["\\Seen"], "trash": False, "size": 4000}
+    for u, m in old.items():
+        msgs[u + 100] = m
+    g = mt.Gmail("mom@gmail.com", "x" * 16)
+    scanned, people = mt.scan(g, 40)                     # only the newest 40 get scanned up front
+    assert not any(b"social.example" in msgs[u]["hdr"] for u in scanned)
+    important = {"alerts@bank.example", "hi@bakery.example"}
+    # Promotions: all + include important (bakery); Social: all; Updates: all, but not the bank
+    answers = iter(["all", "y", "all", "all", "n"])
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
+    chosen = set(mt.review_tabs(g, scanned, people, important, set()))
+    by = lambda dom: {u for u, m in msgs.items() if dom.encode() in m["hdr"]}
+    assert by("social.example") <= chosen                 # old mail fetched and included
+    assert by("bakery") <= chosen                         # opted in
+    assert not (by("bank.example") & chosen)              # important, not opted in
+    assert not (by("jo@gmail.com") & chosen)              # a person: never
+    starred = {u for u, m in msgs.items() if "\\Flagged" in m["flags"]}
+    labeled = {u for u, m in msgs.items() if "Family" in m["labels"]}
+    assert not (chosen & (starred | labeled))
+    primary = {u for u, m in msgs.items() if m["category"] is None}
+    assert not (chosen & primary)                         # Primary never offered
+
+
+def test_skipping_tabs_reads_nothing_extra(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    g = mt.Gmail("mom@gmail.com", "x" * 16)
+    scanned, people = mt.scan(g, 10)
+    fetches = sum(1 for c in fake.calls if c[0] == "FETCH")
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: "")
+    assert mt.review_tabs(g, scanned, people, set(), set()) == []
+    assert sum(1 for c in fake.calls if c[0] == "FETCH") == fetches
