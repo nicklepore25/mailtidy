@@ -43,8 +43,8 @@ class FakeIMAP:
         return "OK", [b'(\\HasNoChildren) "/" "INBOX"',
                       b'(\\All \\HasNoChildren) "/" "[Gmail]/All Mail"',
                       b'(\\Trash \\HasNoChildren) "/" "[Gmail]/Trash"',
-                      b'(\\Sent \\HasNoChildren) "/" "[Gmail]/Sent Mail"',
-                      b'(\\HasNoChildren) "/" "Family"']
+                      b'(\\Sent \\HasNoChildren) "/" "[Gmail]/Sent Mail"'] + \
+            [('(\\HasNoChildren) "/" "%s"' % l).encode() for l in self.labels()]
 
     def select(self, mailbox="INBOX", readonly=False):
         self.folder, self.readonly = mailbox.strip('"'), readonly
@@ -55,7 +55,15 @@ class FakeIMAP:
         if not hasattr(mt.imaplib.IMAP4, name):
             raise AttributeError("real imaplib has no %r" % name)
         raise AttributeError("fake IMAP doesn't implement %r" % name)
-    def create(self, f): self.created.append(f.strip('"')); return "OK", [b""]
+    def create(self, f):
+        f = f.strip('"')
+        if any(x.lower() == f.lower() for x in self.labels() + getattr(self, "hidden", [])):
+            return "NO", [b"[ALREADYEXISTS] Folder name conflicts with existing folder name. (Failure)"]
+        self.created.append(f)
+        return "OK", [b""]
+
+    def labels(self):
+        return ["Family"] + getattr(self, "existing", []) + self.created
 
     def getquotaroot(self, mailbox):
         return "OK", [[b'"INBOX" ""'], [b'"" (STORAGE 14500000 15000000)']]
@@ -116,6 +124,8 @@ class FakeIMAP:
                 out.append(b")")
             return "OK", out
         if cmd == "COPY":
+            if args[1].strip('"') not in self.labels():
+                return "NO", [b"[TRYCREATE] No folder %s (Failure)" % args[1].strip('"').encode()]
             for u in self._expand(args[0]):
                 self.msgs[u]["labels"].add(args[1].strip('"'))
             return "OK", [b""]
@@ -457,3 +467,31 @@ def test_cleanup_only_makes_no_folders(env, monkeypatch):
     trash, files, unsub, promo = mt.review(plan, scanned, [], senders, reviewed, object(), folders, use_folders=False)
     assert files == [] and fake.created == []
     assert not any("File into folders" in line for line in out)
+
+
+def test_existing_label_with_other_case_is_reused_and_hidden_label_is_skipped(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    fake.existing = ["bills and banking"]            # she already has it, lowercase
+    fake.hidden = ["Coupons and Codes"]              # exists in Gmail but hidden from IMAP
+    g, scanned, people, plan, folders, reviewed = run_plan(fake)
+    senders = mt.summarize_senders(scanned, people, g.address)
+    for p in plan:
+        if p["sender"]["addr"] == "deals@shop.example":
+            p.update(action="file", folder="Coupons and Codes")
+    it = iter(["", "", "", ""])
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: next(it))
+    out = []
+    monkeypatch.setattr(mt, "say", lambda *a: out.append(" ".join(map(str, a))))
+    trash, files, unsub, promo = mt.review(plan, scanned, [], senders, reviewed, object(), folders + ["Coupons and Codes"])
+    path = mt.apply(g, trash, files, [], [], scanned)
+    bank = [m for m in msgs.values() if b"bank.example" in m["hdr"]]
+    assert all("bills and banking" in m["labels"] for m in bank)          # reused, not duplicated
+    assert "Bills and Banking" not in fake.created
+    deals = [m for m in msgs.values() if b"deals@" in m["hdr"]]
+    assert not any("Coupons and Codes" in m["labels"] for m in deals)       # skipped, left alone
+    assert all("\\Inbox" in m["labels"] for m in deals if not m["trash"])
+    text = "\n".join(out)
+    assert "Skipped the Coupons and Codes folder" in text and "Show in IMAP" in text
+    assert "Filed 12 emails into 1 folders." in text
+    log = json.loads(path.read_text())
+    assert list(log["filed"]) == ["bills and banking"]                     # undo uses the real name

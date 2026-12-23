@@ -174,12 +174,19 @@ def parse_list(line):
     return m.group("flags").decode(), name.decode()
 
 
+class LabelError(RuntimeError):
+    def __init__(self, label, data):
+        super().__init__("Gmail wouldn't create the folder %r (%s)" % (label, data))
+        self.label = label
+
+
 class Gmail:
     def __init__(self, address, app_password):
         self.address, self.pw = address, app_password
         self.m = imaplib.IMAP4_SSL(IMAP_HOST, timeout=60)
         self.m.login(address, app_password)
         self.folders = {}
+        self.load_names()
         typ, data = self.m.list()
         for line in data or []:
             flags, name = parse_list(line)
@@ -224,10 +231,26 @@ class Gmail:
                         yield int(um.group(1)), meta, lit
             yield None, None, None   # batch boundary marker (for progress)
 
+    def load_names(self):
+        typ, data = self.m.list()
+        self.names = [n for n in (parse_list(line)[1] for line in data or []) if n]
+
     def ensure_label(self, label):
+        """Return the label's real name, creating it if needed. Gmail label names are case-insensitive,
+        so an existing "work" label is reused for "Work"."""
+        def find():
+            return next((n for n in self.names if n.lower() == label.lower()), None)
+        found = find()
+        if found:
+            return found
         typ, data = self.m.create(imap_quote(label))
-        # "ALREADYEXISTS" / NO is fine
-        return True
+        self.load_names()
+        found = find()
+        if found:
+            return found
+        if typ == "OK":
+            return label
+        raise LabelError(label, data)
 
     def copy_to(self, uids, folder):
         for part in chunks(uids, BATCH):
@@ -944,19 +967,31 @@ def apply(g, trash, files, unsub, promo, msgs):
 
     # File first (so nothing we're about to label gets trashed by the promo sweep).
     filed_uids = set()
+    skipped = {}
     for p in files:
         uids = [m["uid"] for m in p["targets"]]
-        g.ensure_label(p["folder"])
-        g.copy_to(uids, p["folder"])
-        log["filed"].setdefault(p["folder"], []).extend(msgs[u]["msgid"] for u in uids)
+        if p["folder"].lower() in skipped:
+            continue
+        try:
+            folder = g.ensure_label(p["folder"])
+            g.copy_to(uids, folder)
+        except RuntimeError as e:
+            skipped[p["folder"].lower()] = p["folder"]
+            say(yellow("  Skipped the %s folder: %s" % (p["folder"], e)))
+            continue
+        log["filed"].setdefault(folder, []).extend(msgs[u]["msgid"] for u in uids)
         inbox_uids = [u for u in uids if msgs[u]["inbox"]]
         if inbox_uids:
             g.store_labels(inbox_uids, "-", ["\\Inbox"])
             log["archived"].extend(msgs[u]["msgid"] for u in inbox_uids)
         filed_uids.update(uids)
         save()
-    if files:
-        say(green("  Filed %s emails into %d folders." % (f"{len(filed_uids):,}", len({p['folder'] for p in files}))))
+    if filed_uids:
+        say(green("  Filed %s emails into %d folders." % (f"{len(filed_uids):,}", len(log["filed"]))))
+    if skipped:
+        say(yellow("  Left in place (not filed): mail for %s." % ", ".join(sorted(skipped.values()))) +
+            dim("\n  If you already have a label with that name, it may be hidden from mail apps: in Gmail go to"
+                "\n  Settings > Labels and tick \"Show in IMAP\" for it, then run mailtidy again."))
 
     to_trash = set()
     for p in trash:
