@@ -57,6 +57,17 @@ class FakeIMAP:
         raise AttributeError("fake IMAP doesn't implement %r" % name)
     def create(self, f): self.created.append(f.strip('"')); return "OK", [b""]
 
+    def getquotaroot(self, mailbox):
+        return "OK", [[b'"INBOX" ""'], [b'"" (STORAGE 14500000 15000000)']]
+
+    def expunge(self):
+        assert self.folder == "[Gmail]/Trash" and not self.readonly, "expunge only ever in Trash"
+        gone = [u for u, m in self.msgs.items() if m["trash"] and "\\Deleted" in m["flags"]]
+        for u in gone:
+            del self.msgs[u]
+        self.expunged = getattr(self, "expunged", []) + gone
+        return "OK", [b""]
+
     def _in_folder(self):
         if self.folder == "[Gmail]/Sent Mail":
             return list(range(1, len(self.sent_to) + 1))
@@ -77,6 +88,9 @@ class FakeIMAP:
                 q = args[1].strip('"')
                 if q.startswith("category:"):
                     hits = [u for u in self._in_folder() if self.msgs[u]["category"] == q.split(":")[1]]
+                elif q.startswith("larger:"):
+                    mb = int(q[7:-1])
+                    hits = [u for u in self._in_folder() if self.msgs[u].get("size", 2048) >= mb * 1e6]
                 elif q == "in:inbox":
                     hits = [u for u in self._in_folder() if "\\Inbox" in self.msgs[u]["labels"]]
                 else:
@@ -96,8 +110,8 @@ class FakeIMAP:
                     continue
                 m = self.msgs[u]
                 labels = " ".join('"%s"' % l if " " in l else l for l in m["labels"])
-                meta = ("%d (X-GM-MSGID %d X-GM-LABELS (%s) UID %d FLAGS (%s) RFC822.SIZE 2048 BODY[HEADER.FIELDS (FROM)] {99}"
-                        % (u, m["msgid"], labels, u, " ".join(m["flags"]))).encode()
+                meta = ("%d (X-GM-MSGID %d X-GM-LABELS (%s) UID %d FLAGS (%s) RFC822.SIZE %d BODY[HEADER.FIELDS (FROM)] {99}"
+                        % (u, m["msgid"], labels, u, " ".join(m["flags"]), m.get("size", 2048))).encode()
                 out.append((meta, m["hdr"]))
                 out.append(b")")
             return "OK", out
@@ -111,6 +125,10 @@ class FakeIMAP:
                 self.msgs[u]["trash"] = dest == "[Gmail]/Trash"
                 if dest == "INBOX":
                     self.msgs[u]["labels"].add("\\Inbox")
+            return "OK", [b""]
+        if cmd == "STORE" and "FLAGS" in args[1]:
+            for u in self._expand(args[0]):
+                self.msgs[u]["flags"].append("\\Deleted")
             return "OK", [b""]
         if cmd == "STORE":
             op, labels = args[1][0], re.findall(r'"([^"]+)"|(\\?\w+)', args[2])
@@ -135,12 +153,13 @@ class FakeIMAP:
 def mailbox():
     msgs, uid = {}, 0
 
-    def add(frm, subj, days, cat=None, inbox=True, starred=False, labels=(), unsub=None, post=None):
+    def add(frm, subj, days, cat=None, inbox=True, starred=False, labels=(), unsub=None, post=None, size=2048):
         nonlocal uid
         uid += 1
         msgs[uid] = {"hdr": hdr(frm, subj, days, unsub, post), "category": cat, "msgid": 9000 + uid,
                      "labels": ({"\\Inbox"} if inbox else set()) | set(labels),
-                     "flags": (["\\Seen"] if days > 3 else []) + (["\\Flagged"] if starred else []), "trash": False}
+                     "flags": (["\\Seen"] if days > 3 else []) + (["\\Flagged"] if starred else []), "trash": False,
+                     "size": size}
 
     for d in range(40):                                            # pure promo noise
         add("Deals Daily <deals@shop.example>", "50%% off day %d" % d, d * 3, "promotions",
@@ -158,6 +177,10 @@ def mailbox():
             unsub="<mailto:leave@shoes.example?subject=unsubscribe>")
     for d in range(3):                                             # unreviewed small promos (sweep)
         add("Rare Store <r%d@rare.example>" % d, "sale", 60, "promotions")
+    for d in range(3):                                             # big video newsletters
+        add("Video Weekly <v@video.example>", "big clip %d" % d, 400 + d, "updates", size=30_000_000)
+    add("Aunt Jo <jo@gmail.com>", "family videos", 700, size=80_000_000)   # big but from a person
+    add("Scanner <scan@office.example>", "scan", 900, size=9_000_000, starred=True)  # big but starred
     return msgs
 
 
@@ -270,7 +293,7 @@ def test_declining_changes_nothing(env, monkeypatch):
     fake, msgs, claude, _ = env
     before = json.dumps({u: sorted(m["labels"]) + [m["trash"]] for u, m in msgs.items()})
     monkeypatch.setattr(mt, "claude_client", lambda: object())
-    answers = iter(["mom@gmail.com", "", "", "", "y", "n"])   # address, 3 sections, promo, final "Go ahead?" no
+    answers = iter(["mom@gmail.com", "", "", "", "y", "", "n"])   # address, 3 sections, promo, storage, "Go ahead?" no
     monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
     monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
     mt.main([])
@@ -312,3 +335,33 @@ def test_every_imap_method_used_exists_in_real_imaplib():
             and n.func.value.attr == "m"}
     missing = [u for u in used if not hasattr(mt.imaplib.IMAP4, u)]
     assert used and not missing, missing
+
+
+def test_storage_mode_trashes_big_mail_and_purges_only_after_DELETE(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
+    monkeypatch.setattr(mt, "claude_client", lambda: pytest.fail("storage mode must not call Claude"))
+    # address, heavy senders: Enter (all), Go ahead: y, purge: DELETE
+    answers = iter(["mom@gmail.com", "", "y", "DELETE"])
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
+    out = []
+    monkeypatch.setattr(mt, "say", lambda *a: out.append(" ".join(map(str, a))))
+    mt.main(["storage"])
+    text = "\n".join(out)
+    assert "Google storage: 14.8 GB of 15.4 GB used" in text
+    assert "family videos" not in text                              # person's mail never offered
+    left = {m["hdr"].decode().split("Subject: ")[1].split("\r")[0] for m in msgs.values()}
+    assert not any(x.startswith("big clip") for x in left)          # purged
+    assert "family videos" in left and "scan" in left               # person + starred kept
+    assert len(fake.expunged) == 3
+    assert all(m["trash"] is False for m in msgs.values())          # nothing else touched
+
+
+def test_purge_skipped_unless_DELETE_typed(env, monkeypatch):
+    fake, msgs, claude, _ = env
+    monkeypatch.setattr(mt, "keychain_get", lambda *a: "x" * 16)
+    answers = iter(["mom@gmail.com", "", "y", "delete"])             # lowercase doesn't count
+    monkeypatch.setattr(mt, "ask", lambda *a, **k: next(answers))
+    mt.main(["storage"])
+    assert not getattr(fake, "expunged", [])
+    assert sum(m["trash"] for m in msgs.values()) == 3              # still recoverable in Trash

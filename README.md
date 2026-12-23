@@ -19,11 +19,20 @@ It walks you through everything, step by step:
    - **File** important mail (bills, banks, travel, health...) into a few plain folders, out of the inbox
    - **Unsubscribe in bulk** from stores and mailing lists, biggest Primary-inbox offenders first
    - **Sweep** old promotions
-5. **Undo** anytime: `~/.mailtidy/bin/mailtidy undo`
+   - **Storage:** your Google storage, the senders taking the most space, and the biggest single emails
+5. **Free the space now (optional):** Trash still counts against storage for 30 days. At the end it offers to
+   permanently delete *only what this run trashed*. You have to type `DELETE`; otherwise it stays in Trash.
+6. **Undo** anytime: `~/.mailtidy/bin/mailtidy undo` (for anything not permanently deleted)
+
+**Short on storage?** Run only the storage part (no Claude, no API key needed):
+
+```
+curl -fsSL https://raw.githubusercontent.com/nicklepore25/mailtidy/main/install.sh | bash -s storage
+```
 
 ## What it never does
 
-- Permanently delete anything. Trashed mail stays in Gmail's Trash for 30 days.
+- Permanently delete anything unless you type `DELETE` at the very end. Otherwise trashed mail stays in Gmail's Trash for 30 days.
 - Touch **starred** mail, mail you already put in your own labels, or mail from **anyone you've written to**.
 - Send your mail anywhere except Anthropic's API, and only sender names, counts and subject lines.
 - Save passwords unless you say yes (then only in this Mac's Keychain). `mailtidy forget` removes them.
@@ -40,6 +49,7 @@ It walks you through everything, step by step:
 
 ```
 ~/.mailtidy/bin/mailtidy              clean up (asks before every change)
+~/.mailtidy/bin/mailtidy storage      free up space: biggest senders and emails (no Claude)
 ~/.mailtidy/bin/mailtidy --dry-run    show the plan, change nothing
 ~/.mailtidy/bin/mailtidy undo         reverse the last run
 ~/.mailtidy/bin/mailtidy forget       remove saved passwords from Keychain

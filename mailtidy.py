@@ -6,10 +6,11 @@
 mailtidy: a careful, Claude-assisted Gmail cleanup that runs on your own computer.
 
   mailtidy            scan, propose a plan, and (after you approve each step) clean up
+  mailtidy storage    free up space: biggest senders and biggest emails (no Claude needed)
   mailtidy --dry-run  scan and show the plan, change nothing
   mailtidy undo       put back everything from the last run (Trash is kept 30 days)
 
-What it never does: permanently delete mail, touch starred mail, touch mail from people
+What it never does: permanently delete mail (unless you type DELETE at the end), touch starred mail, touch mail from people
 you've written to, or send your mail anywhere except Anthropic's API (sender names and
 subject lines only, never message bodies). Everything it changes is logged in
 ~/.mailtidy/runs/ so `mailtidy undo` can reverse it.
@@ -43,6 +44,7 @@ BATCH = 400            # messages per IMAP FETCH/STORE
 MAX_SENDERS = 400      # how many of the biggest senders Claude reviews
 SENDERS_PER_CALL = 60
 CATEGORIES = ("promotions", "social", "updates", "forums")
+BIG_MB = 5             # "big email" threshold for storage mode
 RECENT_CUTOFF = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)
 
 # ---------------------------------------------------------------- terminal helpers
@@ -234,6 +236,33 @@ class Gmail:
             if typ != "OK":
                 raise RuntimeError("Couldn't update labels: %s" % data)
 
+    def quota(self):
+        """(used_bytes, limit_bytes) for the whole Google account (Gmail + Drive + Photos), or None."""
+        try:
+            typ, data = self.m.getquotaroot("INBOX")
+            for item in data:
+                for line in (item if isinstance(item, list) else [item]):
+                    line = line.decode() if isinstance(line, bytes) else str(line)
+                    q = re.search(r"STORAGE (\d+) (\d+)", line)
+                    if q:
+                        return int(q.group(1)) * 1024, int(q.group(2)) * 1024
+        except Exception:
+            pass
+        return None
+
+    def purge_from_trash(self, msgids):
+        """Permanently delete these messages from Trash. Only ever called after explicit confirmation."""
+        self.select(self.folders["\\Trash"], readonly=False)
+        uids = self.uids_for_msgids(msgids)
+        for part in chunks(uids, BATCH):
+            typ, data = self.m.uid("STORE", uid_set(part), "+FLAGS.SILENT", "(\\Deleted)")
+            if typ != "OK":
+                raise RuntimeError("Couldn't empty Trash: %s" % data)
+        if uids:
+            self.m.expunge()
+        self.selected = None
+        return len(uids)
+
     def uids_for_msgids(self, msgids):
         """Map Gmail X-GM-MSGIDs to UIDs in the selected folder."""
         out = []
@@ -297,6 +326,10 @@ def scan(g, limit):
     total_in_box = len(uids)
     uids = uids[-limit:]                       # newest N
     say("  %s messages in All Mail%s" % (f"{total_in_box:,}", (", looking at the newest %s" % f"{len(uids):,}") if total_in_box > len(uids) else ""))
+    big = set(g.search("larger:%dM" % BIG_MB)) - set(uids)
+    if big:                                    # big emails count for storage no matter how old
+        uids = sorted(set(uids) | big)
+        say("  plus %s older emails over %d MB" % (f"{len(big):,}", BIG_MB))
 
     cat_of = {}
     for cat in CATEGORIES:
@@ -824,10 +857,83 @@ def sign_in():
     return g
 
 
+# ---------------------------------------------------------------- storage
+def human_mb(mb):
+    return "%.1f GB" % (mb / 1000) if mb >= 1000 else "%d MB" % round(mb)
+
+
+def show_quota(g):
+    q = g.quota()
+    if q:
+        used, limit = q
+        say(bold("\nGoogle storage: ") + "%s of %s used" % (human_mb(used / 1e6), human_mb(limit / 1e6)) +
+            dim(" (shared by Gmail, Drive and Photos; see one.google.com/storage)"))
+
+
+def review_storage(msgs, people, already, number=5):
+    """Biggest senders by space, then biggest single emails. Returns UIDs to trash.
+    Same protections as everything else: starred, her own labels, people she writes to."""
+    def free(m):
+        return m["uid"] not in already and not m["starred"] and not m["user_labels"] and m["addr"] not in people
+
+    total = sum(m["size"] for m in msgs.values()) / 1e6
+    protected = sum(m["size"] for m in msgs.values() if m["addr"] in people) / 1e6
+    say("\n" + bold("%d. Storage: what takes up space" % number) +
+        dim("  (the emails scanned add up to %s)" % human_mb(total)))
+    if protected >= 100:
+        say(dim("  %s is mail from people you write to. It's never touched here; to free that, save the "
+                "attachments you want and delete those emails in Gmail yourself." % human_mb(protected)))
+
+    by = defaultdict(list)
+    for m in msgs.values():
+        if free(m) and m["addr"]:
+            by[m["addr"]].append(m)
+    heavy = sorted(([a, ms, sum(m["size"] for m in ms) / 1e6] for a, ms in by.items()), key=lambda r: -r[2])
+    heavy = [r for r in heavy if r[2] >= 20][:25]
+    chosen = set()
+    if heavy:
+        show_section("  Biggest senders by space (Trash all their unprotected mail)", heavy,
+                     lambda r: "%-38s %8s  %5d emails" % ((r[1][0]["name"] or r[0])[:38], human_mb(r[2]), len(r[1])))
+        for r in pick(heavy, "trash"):
+            chosen.update(m["uid"] for m in r[1])
+
+    big = sorted((m for m in msgs.values() if free(m) and m["uid"] not in chosen and m["size"] >= BIG_MB * 1e6),
+                 key=lambda m: -m["size"])[:60]
+    if big:
+        show_section("  Biggest single emails (over %d MB)" % BIG_MB, big, lambda m: "%7s  %-28s %s  %s" % (
+            human_mb(m["size"] / 1e6), (m["name"] or m["addr"])[:28],
+            m["date"].date().isoformat() if m["date"] else "          ", m["subject"][:50]))
+        for m in pick(big, "trash"):
+            chosen.add(m["uid"])
+    if not heavy and not big:
+        say("  Nothing big outside of protected mail.")
+    return sorted(chosen)
+
+
+def offer_purge(g, log_file, mb):
+    """Trash only frees space after 30 days. Offer to permanently delete just this run's trashed mail."""
+    log = json.loads(Path(log_file).read_text())
+    ids = log.get("trashed") or []
+    if not ids:
+        return
+    say("\n" + bold("Free the space now?") + " Gmail keeps Trash for 30 days, and it still counts against storage.")
+    say("  This would permanently delete only the %s emails this run moved to Trash (about %s)." % (
+        f"{len(ids):,}", human_mb(mb)))
+    say(yellow("  This can't be undone. Leave it, and Gmail empties them on its own in 30 days."))
+    if ask("  Type DELETE to permanently delete them now, or press Enter to keep them in Trash") != "DELETE":
+        say(dim("  Kept in Trash."))
+        return
+    n = g.purge_from_trash(ids)
+    log["purged"] = ids
+    log["trashed"] = []
+    Path(log_file).write_text(json.dumps(log, indent=1))
+    say(green("  Permanently deleted %s emails." % f"{n:,}"))
+
+
 # ---------------------------------------------------------------- main
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="mailtidy", description="Careful, Claude-assisted Gmail cleanup.")
-    ap.add_argument("command", nargs="?", default="clean", choices=["clean", "undo", "forget"])
+    ap.add_argument("command", nargs="?", default="clean", choices=["clean", "storage", "undo", "forget"])
     ap.add_argument("--dry-run", action="store_true", help="scan and show the plan; change nothing")
     ap.add_argument("--limit", type=int, default=60000, help="look at the newest N messages (default 60000)")
     args = ap.parse_args(argv)
@@ -845,28 +951,36 @@ def main(argv=None):
             undo(g)
             return
         t0 = time.time()
+        show_quota(g)
         msgs, people = scan(g, args.limit)
         senders = summarize_senders(msgs, people, g.address)
         big = sum(s["count"] for s in senders[:MAX_SENDERS])
         say("  %s senders; the top %d account for %s emails. (%ds)" % (
             f"{len(senders):,}", min(len(senders), MAX_SENDERS), f"{big:,}", time.time() - t0))
 
-        client = claude_client()
-        plan, folders, cost, reviewed = plan_with_claude(client, senders)
-        say(dim("  Claude cost for this review: about $%.2f" % cost))
-
-        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
-        promo = [m["uid"] for m in msgs.values()
-                 if m["category"] == "promotions" and not m["starred"] and not m["user_labels"]
-                 and m["addr"] not in people and m["addr"] not in reviewed and m["date"] and m["date"] < cutoff]
+        plan, folders, cost, reviewed, promo = [], [], 0.0, set(), []
+        if args.command == "clean":
+            client = claude_client()
+            plan, folders, cost, reviewed = plan_with_claude(client, senders)
+            say(dim("  Claude cost for this review: about $%.2f" % cost))
+            cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
+            promo = [m["uid"] for m in msgs.values()
+                     if m["category"] == "promotions" and not m["starred"] and not m["user_labels"]
+                     and m["addr"] not in people and m["addr"] not in reviewed and m["date"] and m["date"] < cutoff]
 
         if args.dry_run:
             say(yellow("\nDry run: here's the plan. Nothing will change."))
-        trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed)
-        n_trash = len({m["uid"] for p in trash for m in p["targets"]} | set(promo))
+        trash, files, unsub = [], [], []
+        if args.command == "clean":
+            trash, files, unsub, promo = review(plan, msgs, promo, senders, reviewed)
+        already = {m["uid"] for p in trash for m in p["targets"]} | set(promo)
+        promo = list(set(promo) | set(review_storage(msgs, people, already, number=5 if args.command == "clean" else 1)))
+        trash_uids = {m["uid"] for p in trash for m in p["targets"]} | set(promo)
+        n_trash = len(trash_uids)
+        mb = sum(msgs[u]["size"] for u in trash_uids if u in msgs) / 1e6
         n_file = sum(len(p["targets"]) for p in files)
-        say("\n" + bold("Summary: ") + "%s to Trash, %s filed into folders, %d unsubscribes." % (
-            f"{n_trash:,}", f"{n_file:,}", len(unsub)))
+        say("\n" + bold("Summary: ") + "%s to Trash (%s), %s filed into folders, %d unsubscribes." % (
+            f"{n_trash:,}", human_mb(mb), f"{n_file:,}", len(unsub)))
         if args.dry_run:
             say(yellow("Dry run, so nothing changed."))
             return
@@ -876,8 +990,10 @@ def main(argv=None):
         if not yes(bold("Go ahead?"), False):
             say("Stopped. Nothing changed.")
             return
-        apply(g, trash, files, unsub, promo, msgs)
-        say(bold("\nAll done.") + " Anything in Trash can be restored for 30 days, or run " +
+        log_file = apply(g, trash, files, unsub, promo, msgs)
+        if n_trash:
+            offer_purge(g, log_file, mb)
+        say(bold("\nAll done.") + " Anything still in Trash can be restored for 30 days, or run " +
             bold("mailtidy undo") + ".")
     finally:
         g.close()
