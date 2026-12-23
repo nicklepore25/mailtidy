@@ -28,4 +28,7 @@ EOF
 chmod +x "$BIN/mailtidy"
 
 # stdin is the curl pipe, so read answers from the keyboard instead.
-exec "$UV" run --quiet --script "$DIR/mailtidy.py" "$@" </dev/tty
+if (exec </dev/tty) 2>/dev/null; then
+  exec "$UV" run --quiet --script "$DIR/mailtidy.py" "$@" </dev/tty
+fi
+echo "Installed. Open Terminal and run: $BIN/mailtidy"
